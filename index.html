@@ -1,0 +1,361 @@
+import React, { useState, useEffect } from 'react';
+import { Search, Plus, BookOpen, User, ChevronRight, FileText, Save, ArrowLeft, AlertCircle, Settings, ExternalLink } from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { 
+  getFirestore, 
+  collection, 
+  addDoc, 
+  onSnapshot, 
+  serverTimestamp,
+  query
+} from 'firebase/firestore';
+
+// ==================================================================================
+// ⬇️ ZONE DE CONFIGURATION (A REMPLIR POUR GITHUB/PRODUCTION) ⬇️
+// ==================================================================================
+// 1. Allez sur https://console.firebase.google.com/
+// 2. Créez un projet, ajoutez une appli Web
+// 3. Copiez les valeurs ici :
+const myFirebaseConfig = {
+  apiKey: "",             // Ex: "AIzaSyD..."
+  authDomain: "",         // Ex: "mon-projet.firebaseapp.com"
+  projectId: "",          // Ex: "mon-projet"
+  storageBucket: "",
+  messagingSenderId: "",
+  appId: ""
+};
+// ==================================================================================
+
+// --- Initialisation intelligente ---
+let app, auth, db;
+let configError = null;
+
+// Détection : Est-ce qu'on a la config utilisateur OU la config démo de l'aperçu ?
+try {
+  const hasUserConfig = myFirebaseConfig.apiKey.length > 0;
+  
+  if (hasUserConfig) {
+    // CAS 1 : VRAIE PRODUCTION (GitHub, Vercel...)
+    app = initializeApp(myFirebaseConfig);
+  } else if (typeof __firebase_config !== 'undefined') {
+    // CAS 2 : APERÇU (Environnement de test temporaire)
+    const demoConfig = JSON.parse(__firebase_config);
+    app = initializeApp(demoConfig);
+  } else {
+    // CAS 3 : PAS DE CONFIG (Localhost sans clés)
+    throw new Error("Aucune configuration trouvée");
+  }
+  
+  auth = getAuth(app);
+  db = getFirestore(app);
+} catch (e) {
+  configError = "Configuration Firebase manquante";
+}
+
+// Nom de la collection (Vous pouvez changer 'profshare_data' pour ce que vous voulez)
+const COLLECTION_PATH = ['teachers']; 
+const TESTS_PATH = ['tests'];
+
+export default function App() {
+  // --- États ---
+  const [user, setUser] = useState(null);
+  const [view, setView] = useState('home'); 
+  const [teachers, setTeachers] = useState([]);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [selectedTeacher, setSelectedTeacher] = useState(null);
+  const [teacherTests, setTeacherTests] = useState([]);
+  
+  const [newTeacher, setNewTeacher] = useState({ lastName: '', firstName: '', subject: '' });
+  const [newTest, setNewTest] = useState({ title: '', description: '', content: '' });
+  const [loading, setLoading] = useState(false);
+  const [showTestForm, setShowTestForm] = useState(false);
+  const [uiError, setUiError] = useState(null);
+
+  // --- 1. Authentification ---
+  useEffect(() => {
+    if (configError || !auth) return;
+
+    const initAuth = async () => {
+      try {
+        // Connexion anonyme simple pour permettre l'accès à la DB
+        await signInAnonymously(auth);
+      } catch (e) {
+        console.error("Auth error:", e);
+        setUiError("Erreur d'authentification : " + e.message);
+      }
+    };
+    initAuth();
+    
+    const unsubscribe = onAuthStateChanged(auth, (u) => setUser(u));
+    return () => unsubscribe();
+  }, []);
+
+  // --- 2. Chargement des Professeurs ---
+  useEffect(() => {
+    if (!user || !db) return;
+
+    // Note: Pour la compatibilité avec l'aperçu, on utilise parfois des chemins complexes.
+    // Pour votre version PROD, on utilise des collections simples à la racine.
+    // Si on est dans l'aperçu, on doit utiliser le chemin sécurisé, sinon le chemin standard.
+    let teachersRef;
+    if (typeof __app_id !== 'undefined') {
+       // Mode Aperçu
+       teachersRef = collection(db, 'artifacts', __app_id, 'public', 'data', 'teachers');
+    } else {
+       // Mode Production (VOTRE Firebase)
+       teachersRef = collection(db, 'teachers');
+    }
+
+    const unsubscribe = onSnapshot(query(teachersRef), (snapshot) => {
+      const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      data.sort((a, b) => (a.lastName || '').localeCompare(b.lastName || ''));
+      setTeachers(data);
+    }, (err) => {
+      console.error(err);
+      setUiError("Erreur chargement profs (Permissions insuffisantes ? Vérifiez les règles Firestore).");
+    });
+
+    return () => unsubscribe();
+  }, [user]);
+
+  // --- 3. Chargement des Contrôles ---
+  useEffect(() => {
+    if (!user || !db) return;
+
+    let testsRef;
+    if (typeof __app_id !== 'undefined') {
+       testsRef = collection(db, 'artifacts', __app_id, 'public', 'data', 'tests');
+    } else {
+       testsRef = collection(db, 'tests');
+    }
+
+    const unsubscribe = onSnapshot(query(testsRef), (snapshot) => {
+      const allTests = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      if (selectedTeacher) {
+        const filtered = allTests.filter(t => t.teacherId === selectedTeacher.id);
+        filtered.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+        setTeacherTests(filtered);
+      } else {
+        setTeacherTests([]);
+      }
+    }, (err) => console.error(err));
+
+    return () => unsubscribe();
+  }, [user, selectedTeacher]);
+
+  // --- Actions ---
+  const handleAddTeacher = async (e) => {
+    e.preventDefault();
+    if (!newTeacher.lastName || !newTeacher.subject) return;
+    setLoading(true);
+    try {
+      let ref;
+      if (typeof __app_id !== 'undefined') {
+         ref = collection(db, 'artifacts', __app_id, 'public', 'data', 'teachers');
+      } else {
+         ref = collection(db, 'teachers');
+      }
+
+      await addDoc(ref, {
+        lastName: newTeacher.lastName.toUpperCase(),
+        firstName: newTeacher.firstName,
+        subject: newTeacher.subject,
+        createdAt: serverTimestamp(),
+        createdBy: user.uid
+      });
+      setNewTeacher({ lastName: '', firstName: '', subject: '' });
+      setView('home');
+    } catch (err) {
+      setUiError("Erreur sauvegarde: " + err.message);
+    } finally { setLoading(false); }
+  };
+
+  const handleAddTest = async (e) => {
+    e.preventDefault();
+    if (!newTest.title || !selectedTeacher) return;
+    setLoading(true);
+    try {
+      let ref;
+      if (typeof __app_id !== 'undefined') {
+         ref = collection(db, 'artifacts', __app_id, 'public', 'data', 'tests');
+      } else {
+         ref = collection(db, 'tests');
+      }
+
+      await addDoc(ref, {
+        teacherId: selectedTeacher.id,
+        title: newTest.title,
+        description: newTest.description,
+        content: newTest.content,
+        createdAt: serverTimestamp(),
+        createdBy: user.uid
+      });
+      setNewTest({ title: '', description: '', content: '' });
+      setShowTestForm(false);
+    } catch (err) {
+      setUiError("Erreur sauvegarde: " + err.message);
+    } finally { setLoading(false); }
+  };
+
+  const filteredTeachers = teachers.filter(t => 
+    (t.lastName || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+    (t.subject || '').toLowerCase().includes(searchTerm.toLowerCase())
+  );
+
+  // --- Rendu : Écran si Config Manquante ---
+  if (configError) {
+    return (
+      <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4">
+        <div className="bg-white max-w-2xl w-full p-8 rounded-xl shadow-xl border-t-4 border-amber-500">
+          <div className="flex items-center gap-3 text-amber-600 mb-6">
+            <Settings className="h-10 w-10" />
+            <h1 className="text-3xl font-bold">Configuration Manquante</h1>
+          </div>
+          
+          <p className="text-lg text-slate-700 mb-6">
+            L'application est prête, mais elle n'est pas connectée à <strong>votre</strong> base de données.
+          </p>
+
+          <div className="space-y-6">
+            <div className="bg-slate-50 p-5 rounded-lg border border-slate-200">
+              <h3 className="font-bold text-indigo-900 mb-2 flex items-center gap-2">
+                <span className="bg-indigo-600 text-white w-6 h-6 rounded-full flex items-center justify-center text-sm">1</span>
+                Ouvrez le fichier App.jsx
+              </h3>
+              <p className="text-slate-600 text-sm ml-8">
+                Regardez tout en haut du code, aux lignes 15-25.
+              </p>
+            </div>
+
+            <div className="bg-slate-50 p-5 rounded-lg border border-slate-200">
+              <h3 className="font-bold text-indigo-900 mb-2 flex items-center gap-2">
+                <span className="bg-indigo-600 text-white w-6 h-6 rounded-full flex items-center justify-center text-sm">2</span>
+                Collez vos clés Firebase
+              </h3>
+              <p className="text-slate-600 text-sm ml-8 mb-2">
+                Remplacez les guillemets vides par vos clés API :
+              </p>
+              <code className="block bg-slate-800 text-green-400 p-3 rounded text-sm font-mono overflow-x-auto">
+                const myFirebaseConfig = &#123;<br/>
+                &nbsp;&nbsp;apiKey: "AIzaSyD...",<br/>
+                &nbsp;&nbsp;authDomain: "...",<br/>
+                &nbsp;&nbsp;...<br/>
+                &#125;;
+              </code>
+            </div>
+          </div>
+
+          <p className="mt-8 text-slate-500 text-sm text-center">
+            Une fois le code modifié et enregistré, rafraîchissez cette page.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  // --- Rendu : Application Normale ---
+  if (!user) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 text-slate-500">
+        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-indigo-600 mb-4"></div>
+        <p>Connexion à la base de données...</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 font-sans">
+      <nav className="bg-white border-b border-slate-200 sticky top-0 z-10 px-4 h-16 flex items-center justify-between shadow-sm">
+        <div onClick={() => { setView('home'); setSelectedTeacher(null); setUiError(null); }} className="flex items-center gap-2 cursor-pointer">
+          <div className="bg-indigo-600 text-white p-1.5 rounded-lg"><BookOpen className="h-5 w-5" /></div>
+          <span className="text-lg font-bold bg-gradient-to-r from-indigo-700 to-purple-600 bg-clip-text text-transparent">ProfShare</span>
+        </div>
+        {view !== 'home' && <button onClick={() => setView('home')} className="text-sm text-slate-500 hover:text-indigo-600 font-medium">Accueil</button>}
+      </nav>
+
+      <main className="max-w-4xl mx-auto p-4 md:p-6">
+        {uiError && (
+          <div className="mb-6 bg-red-50 border border-red-200 text-red-700 p-4 rounded-xl flex items-start gap-3">
+            <AlertCircle className="h-5 w-5 mt-0.5 flex-shrink-0" />
+            <div><h4 className="font-bold text-sm">Erreur</h4><p className="text-sm mt-1">{uiError}</p></div>
+            <button onClick={() => setUiError(null)} className="ml-auto text-red-400 hover:text-red-600">✕</button>
+          </div>
+        )}
+        
+        {view === 'home' && (
+          <div className="space-y-6 animate-fade-in">
+            <div className="flex flex-col md:flex-row gap-4 bg-white p-6 rounded-xl shadow-sm border border-slate-100">
+              <div className="relative flex-1">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 h-5 w-5" />
+                <input type="text" placeholder="Chercher un prof..." className="w-full pl-10 pr-4 py-3 rounded-lg border border-slate-200 focus:ring-2 focus:ring-indigo-200 outline-none" value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} />
+              </div>
+              <button onClick={() => setView('add-teacher')} className="bg-indigo-600 hover:bg-indigo-700 text-white px-6 py-3 rounded-lg font-medium shadow-md transition flex items-center justify-center gap-2"><Plus className="h-5 w-5" />Ajouter un Prof</button>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {filteredTeachers.map((teacher) => (
+                <div key={teacher.id} onClick={() => { setSelectedTeacher(teacher); setView('teacher-details'); setShowTestForm(false); setUiError(null); }} className="group bg-white p-5 rounded-xl border border-slate-100 hover:border-indigo-200 hover:shadow-md cursor-pointer transition flex items-center justify-between">
+                  <div className="flex items-center gap-4">
+                    <div className="bg-indigo-50 text-indigo-600 p-3 rounded-full group-hover:bg-indigo-100 transition"><User className="h-6 w-6" /></div>
+                    <div><h3 className="font-bold text-slate-800 text-lg">{teacher.lastName} {teacher.firstName}</h3><p className="text-sm text-slate-500">{teacher.subject}</p></div>
+                  </div>
+                  <ChevronRight className="text-slate-300 group-hover:text-indigo-400" />
+                </div>
+              ))}
+              {filteredTeachers.length === 0 && <div className="col-span-full text-center py-10 text-slate-400">{searchTerm ? "Aucun résultat." : "Aucun professeur."}</div>}
+            </div>
+          </div>
+        )}
+
+        {view === 'add-teacher' && (
+          <div className="bg-white p-8 rounded-xl shadow-lg border border-slate-100 max-w-lg mx-auto animate-slide-up">
+            <button onClick={() => { setView('home'); setUiError(null); }} className="text-slate-500 hover:text-slate-800 mb-6 flex items-center gap-2"><ArrowLeft className="h-4 w-4" /> Retour</button>
+            <h2 className="text-2xl font-bold mb-6 text-slate-800">Nouveau Professeur</h2>
+            <form onSubmit={handleAddTeacher} className="space-y-4">
+              <input type="text" placeholder="Nom (ex: DURAND)" required className="w-full p-3 rounded-lg border border-slate-200 focus:ring-2 focus:ring-indigo-200 outline-none uppercase" value={newTeacher.lastName} onChange={(e) => setNewTeacher({ ...newTeacher, lastName: e.target.value })} />
+              <input type="text" placeholder="Prénom" className="w-full p-3 rounded-lg border border-slate-200 focus:ring-2 focus:ring-indigo-200 outline-none" value={newTeacher.firstName} onChange={(e) => setNewTeacher({ ...newTeacher, firstName: e.target.value })} />
+              <select required className="w-full p-3 rounded-lg border border-slate-200 focus:ring-2 focus:ring-indigo-200 outline-none bg-white" value={newTeacher.subject} onChange={(e) => setNewTeacher({ ...newTeacher, subject: e.target.value })}>
+                <option value="">Matière...</option>
+                {['Mathématiques', 'Français', 'Histoire-Géo', 'Physique-Chimie', 'SVT', 'Anglais', 'Espagnol', 'Philosophie', 'EPS', 'Autre'].map(m => <option key={m} value={m}>{m}</option>)}
+              </select>
+              <button type="submit" disabled={loading} className="w-full bg-indigo-600 hover:bg-indigo-700 text-white py-3 rounded-lg font-bold shadow-md transition disabled:opacity-50">{loading ? "..." : "Ajouter"}</button>
+            </form>
+          </div>
+        )}
+
+        {view === 'teacher-details' && selectedTeacher && (
+          <div className="animate-fade-in">
+            <button onClick={() => { setView('home'); setUiError(null); }} className="text-slate-500 hover:text-indigo-600 mb-6 flex items-center gap-2"><ArrowLeft className="h-4 w-4" /> Retour</button>
+            <div className="bg-gradient-to-r from-indigo-600 to-purple-600 rounded-2xl p-6 md:p-8 text-white shadow-lg mb-8 flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+              <div className="flex items-center gap-4">
+                <div className="bg-white/20 p-3 rounded-full"><User className="h-8 w-8 text-white" /></div>
+                <div><h1 className="text-2xl md:text-3xl font-bold">{selectedTeacher.lastName} {selectedTeacher.firstName}</h1><p className="text-indigo-100">{selectedTeacher.subject}</p></div>
+              </div>
+              <button onClick={() => setShowTestForm(!showTestForm)} className={`px-4 py-2 rounded-lg font-bold transition flex items-center gap-2 text-sm md:text-base ${showTestForm ? 'bg-white/10 hover:bg-white/20' : 'bg-white text-indigo-600 hover:bg-indigo-50'}`}>{showTestForm ? "Fermer" : "Ajouter Contrôle"}{!showTestForm && <Plus className="h-4 w-4" />}</button>
+            </div>
+            {showTestForm && (
+              <div className="bg-white p-6 rounded-xl border-2 border-indigo-100 shadow-sm mb-8 animate-slide-down">
+                <form onSubmit={handleAddTest} className="space-y-4">
+                  <input type="text" placeholder="Titre (ex: DS n°3)" required className="w-full p-3 rounded-lg border border-slate-200 focus:ring-2 focus:ring-indigo-200 outline-none" value={newTest.title} onChange={(e) => setNewTest({...newTest, title: e.target.value})} />
+                  <textarea placeholder="Description..." className="w-full p-3 rounded-lg border border-slate-200 focus:ring-2 focus:ring-indigo-200 outline-none h-20" value={newTest.description} onChange={(e) => setNewTest({...newTest, description: e.target.value})} />
+                  <textarea placeholder="Lien PDF ou contenu..." className="w-full p-3 rounded-lg border border-slate-200 focus:ring-2 focus:ring-indigo-200 outline-none font-mono text-sm bg-slate-50 h-24" value={newTest.content} onChange={(e) => setNewTest({...newTest, content: e.target.value})} />
+                  <div className="flex justify-end"><button type="submit" disabled={loading} className="bg-green-600 hover:bg-green-700 text-white px-6 py-2 rounded-lg font-medium transition flex items-center gap-2"><Save className="h-4 w-4" /> {loading ? "..." : "Publier"}</button></div>
+                </form>
+              </div>
+            )}
+            <div className="space-y-4">
+              {teacherTests.map((test) => (
+                <div key={test.id} className="bg-white p-6 rounded-xl shadow-sm border border-slate-100 hover:border-indigo-200 transition">
+                  <div className="flex justify-between items-start mb-2"><h4 className="font-bold text-lg text-indigo-900">{test.title}</h4><span className="text-xs bg-slate-100 text-slate-500 px-2 py-1 rounded-full">{test.createdAt?.seconds ? new Date(test.createdAt.seconds * 1000).toLocaleDateString() : 'Récemment'}</span></div>
+                  {test.description && <p className="text-slate-600 text-sm mb-3">{test.description}</p>}
+                  {test.content && <div className="bg-slate-50 p-3 rounded border border-slate-200 text-sm overflow-x-auto">{test.content.startsWith('http') ? <a href={test.content} target="_blank" rel="noreferrer" className="text-indigo-600 hover:underline flex items-center gap-2"><BookOpen className="h-4 w-4" /> Ouvrir doc</a> : <pre className="font-sans whitespace-pre-wrap text-slate-700">{test.content}</pre>}</div>}
+                </div>
+              ))}
+              {teacherTests.length === 0 && <div className="text-center py-10 bg-slate-50 rounded-xl border border-dashed border-slate-300 text-slate-400">Aucun contrôle.</div>}
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
